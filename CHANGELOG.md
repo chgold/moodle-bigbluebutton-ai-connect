@@ -1,0 +1,22 @@
+# Changelog — local_aiconnectbbb
+
+## [1.1.0] — 2026-11-19
+
+### Added (Deep Research round 2026-11-19)
+- 20 new tools (26 in total): createMeetingCopy (duplicate a room), deleteMeeting, setMeetingVisibility, setMeetingLockSettings,
+  setMeetingCompletionRules, setGuestAccess, getGuestAccessLink, listParticipantRules, recordings
+  (publish/unpublish/protect/unprotect/delete/updateRecordingMetadata/listImportableRecordings/importRecording),
+  getEngagementReport, getCompletionStatusByUser, getServerStatus, syncPendingRecordings.
+- Destructive tools return a preview and run only with confirm=true.
+- Tools that need a BigBlueButton server return a clear server_not_configured error when none is set.
+
+### Changed
+- createMeeting / updateMeeting go through Moodle's create_module / update_moduleinfo (events, calendar,
+  completion). A new room gets Moodle's default participant list, so its creator is a moderator
+  (1.0.0 created rooms with viewers only).
+- Edit tools require moodle/course:manageactivities (the edit-form capability) instead of addinstance.
+- addParticipant validates the selection (role must exist, user must be enrolled); removeParticipant
+  refuses to remove the last moderator.
+
+## [1.0.0] — 2026-09-03
+- First release: createMeeting, updateMeeting, startMeeting, endMeeting, addParticipant, removeParticipant.

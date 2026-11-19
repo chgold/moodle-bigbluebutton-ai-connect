@@ -15,9 +15,21 @@
 // along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
 
 /**
- * BigBlueButton Pro tool-set. Extends the core module_base contract and is
- * registered into the core registry by local_aiconnect\module\pro_loader only
- * when the site edition grants Pro. Capability-gated on mod_bigbluebuttonbn.
+ * BigBlueButton Pro tool-set (mod_bigbluebuttonbn).
+ *
+ * Registered into the core registry by local_aiconnect\module\pro_loader only
+ * when the site edition grants Pro. Every tool is capability-gated on
+ * mod_bigbluebuttonbn (Capability-Aware Manifest, #803): absent from the
+ * manifest and 424 on a direct call when the module is missing or disabled.
+ *
+ * API layer: rooms go through create_module / update_moduleinfo /
+ * duplicate_module / course_delete_module / set_coursemodule_visible, live
+ * meetings through mod_bigbluebuttonbn\meeting and the end_meeting external,
+ * recordings through the update_recording / get_recordings_to_import
+ * externals and mod_bigbluebuttonbn\recording, reports through the module's
+ * own logs and custom completion. Permission checks are Moodle's own
+ * capabilities for the acting user (the session user is the token's user).
+ * Tools that need a BigBlueButton server say so clearly when none is set.
  *
  * @package    local_aiconnectbbb
  * @copyright  2026 Goldt <https://github.com/chgold>
@@ -27,277 +39,958 @@
 namespace local_aiconnectbbb\module;
 
 use local_aiconnect\module\module_base;
+use mod_bigbluebuttonbn\instance;
+use mod_bigbluebuttonbn\local\config;
+use mod_bigbluebuttonbn\recording;
 
 defined('MOODLE_INTERNAL') || die();
 
+/**
+ * BigBlueButton Pro tools.
+ */
 class pro_module extends module_base {
-
     /** @var string Tool namespace prefix. */
     protected string $module_name = 'bigbluebutton_pro';
 
-    protected function register_tools(): void {
-        $cap = 'mod_bigbluebuttonbn';
+    /** Capability key (Capability-Aware Manifest #803). */
+    private const CAP = 'mod_bigbluebuttonbn';
 
-        $this->register_tool('createMeeting', [
-            'description'         => 'Create a new BigBlueButton meeting activity in a course',
-            'input_schema'        => ['type' => 'object', 'required' => ['courseid', 'name'],
-                'properties' => [
-                    'courseid' => ['type' => 'integer', 'description' => 'Course ID'],
-                    'name'     => ['type' => 'string', 'description' => 'Meeting activity name'],
-                    'welcome'  => ['type' => 'string', 'description' => 'Welcome message'],
-                    'record'   => ['type' => 'boolean', 'description' => 'Enable recording'],
-                    'section'  => ['type' => 'integer', 'description' => 'Course section (default 0)'],
-                ]],
-            'required_scope'      => 'write',
-            'requires_capability' => $cap,
-        ]);
+    /** Lock settings (each has a site "{name}_editable" setting). */
+    private const LOCKS = ['muteonstart', 'disablecam', 'disablemic', 'disableprivatechat', 'disablepublicchat',
+        'disablenote', 'hideuserlist'];
 
-        $this->register_tool('updateMeeting', [
-            'description'         => 'Update a BigBlueButton meeting activity configuration',
-            'input_schema'        => ['type' => 'object', 'required' => ['bigbluebuttonbnid'],
-                'properties' => [
-                    'bigbluebuttonbnid' => ['type' => 'integer'],
-                    'name'              => ['type' => 'string'],
-                    'welcome'           => ['type' => 'string'],
-                    'record'            => ['type' => 'boolean'],
-                    'openingtime'       => ['type' => 'integer'],
-                    'closingtime'       => ['type' => 'integer'],
-                ]],
-            'required_scope'      => 'write',
-            'requires_capability' => $cap,
-        ]);
+    /** Engagement completion rules. */
+    private const ENGAGEMENT = ['chats', 'talks', 'raisehand', 'pollvotes', 'emojis'];
 
-        $this->register_tool('startMeeting', [
-            'description'         => 'Create/start the live meeting on the BigBlueButton server (requires a configured server)',
-            'input_schema'        => ['type' => 'object', 'required' => ['bigbluebuttonbnid'],
-                'properties' => ['bigbluebuttonbnid' => ['type' => 'integer'], 'groupid' => ['type' => 'integer']]],
-            'required_scope'      => 'write',
-            'requires_capability' => $cap,
-        ]);
+    /** Instance types. */
+    private const TYPES = ['all' => instance::TYPE_ALL, 'room' => instance::TYPE_ROOM_ONLY, 'recordings' => instance::TYPE_RECORDING_ONLY];
 
-        $this->register_tool('endMeeting', [
-            'description'         => 'End the live BigBlueButton meeting (requires a configured server)',
-            'input_schema'        => ['type' => 'object', 'required' => ['bigbluebuttonbnid'],
-                'properties' => ['bigbluebuttonbnid' => ['type' => 'integer'], 'groupid' => ['type' => 'integer']]],
-            'required_scope'      => 'write',
-            'requires_capability' => $cap,
-        ]);
-
-        $this->register_tool('addParticipant', [
-            'description'         => 'Add a participant rule (user/role/all) to a BigBlueButton meeting',
-            'input_schema'        => ['type' => 'object', 'required' => ['bigbluebuttonbnid', 'selectiontype', 'role'],
-                'properties' => [
-                    'bigbluebuttonbnid' => ['type' => 'integer'],
-                    'selectiontype'     => ['type' => 'string', 'description' => 'all | role | user'],
-                    'selectionid'       => ['type' => 'string', 'description' => 'role shortname or user id (empty for all)'],
-                    'role'              => ['type' => 'string', 'description' => 'moderator | viewer'],
-                ]],
-            'required_scope'      => 'write',
-            'requires_capability' => $cap,
-        ]);
-
-        $this->register_tool('removeParticipant', [
-            'description'         => 'Remove a participant rule from a BigBlueButton meeting',
-            'input_schema'        => ['type' => 'object', 'required' => ['bigbluebuttonbnid', 'selectiontype', 'selectionid'],
-                'properties' => [
-                    'bigbluebuttonbnid' => ['type' => 'integer'],
-                    'selectiontype'     => ['type' => 'string'],
-                    'selectionid'       => ['type' => 'string'],
-                ]],
-            'required_scope'      => 'write',
-            'requires_capability' => $cap,
+    /**
+     * Register one tool with the common capability key.
+     *
+     * @param string $name Short name.
+     * @param string $description Description for the agent.
+     * @param array $required Required parameter names.
+     * @param array $props JSON-schema properties.
+     * @param string $scope read | write | admin.
+     */
+    private function tool(string $name, string $description, array $required, array $props, string $scope): void {
+        $schema = ['type' => 'object', 'properties' => $props ?: new \stdClass()];
+        if ($required) {
+            $schema['required'] = $required;
+        }
+        $this->register_tool($name, [
+            'description'         => $description,
+            'input_schema'        => $schema,
+            'required_scope'      => $scope,
+            'requires_capability' => self::CAP,
         ]);
     }
 
+    protected function register_tools(): void {
+        $id = ['type' => 'integer', 'description' => 'BigBlueButton activity id (bigbluebuttonbn.id)'];
+        $rec = ['type' => 'integer', 'description' => 'Moodle recording id (bigbluebuttonbn_recordings.id)'];
+        $confirm = ['type' => 'boolean', 'description' => 'Must be true to actually run; without it the tool only returns a preview'];
+        $needsserver = ' Needs a configured BigBlueButton server.';
+
+        // Rooms.
+        $this->tool(
+            'createMeeting',
+            'Create a BigBlueButton room in a course through Moodle\'s create_module (events, calendar, '
+            . 'completion). Default participants follow the site setting: the creator is moderator, everyone else viewer.',
+            ['courseid', 'name'],
+            [
+            'courseid' => ['type' => 'integer'], 'name' => ['type' => 'string'], 'intro' => ['type' => 'string'],
+            'welcome' => ['type' => 'string'], 'section' => ['type' => 'integer'],
+            'type' => ['type' => 'string', 'description' => 'all (room + recordings, default) | room | recordings'],
+            'record' => ['type' => 'boolean'], 'wait' => ['type' => 'boolean', 'description' => 'Wait for a moderator before joining'],
+            'openingtime' => ['type' => 'integer', 'description' => 'Unix time (0 = none)'],
+            'closingtime' => ['type' => 'integer', 'description' => 'Unix time (0 = none)'],
+            'userlimit' => ['type' => 'integer'], 'visible' => ['type' => 'boolean'],
+            ],
+            'write'
+        );
+        $this->tool('updateMeeting', 'Update a BigBlueButton room: name, description, welcome message, recording, wait for moderator, '
+            . 'opening / closing time, user limit (update_moduleinfo).', ['bigbluebuttonbnid'], [
+            'bigbluebuttonbnid' => $id, 'name' => ['type' => 'string'], 'intro' => ['type' => 'string'],
+            'welcome' => ['type' => 'string'], 'record' => ['type' => 'boolean'], 'wait' => ['type' => 'boolean'],
+            'openingtime' => ['type' => 'integer'], 'closingtime' => ['type' => 'integer'], 'userlimit' => ['type' => 'integer'],
+        ], 'write');
+        $this->tool('createMeetingCopy', 'Duplicate a BigBlueButton room (e.g. for a weekly session), optionally into another section '
+            . 'and with a new name / opening / closing time.', ['bigbluebuttonbnid'], [
+            'bigbluebuttonbnid' => $id, 'section' => ['type' => 'integer'], 'name' => ['type' => 'string'],
+            'openingtime' => ['type' => 'integer'], 'closingtime' => ['type' => 'integer'],
+        ], 'write');
+        $this->tool(
+            'deleteMeeting',
+            'Delete a BigBlueButton room with its logs. Without confirm=true only a preview is returned.',
+            ['bigbluebuttonbnid'],
+            ['bigbluebuttonbnid' => $id, 'confirm' => $confirm],
+            'write'
+        );
+        $this->tool('setMeetingVisibility', 'Show or hide a BigBlueButton room for students.', ['bigbluebuttonbnid', 'visible'], [
+            'bigbluebuttonbnid' => $id, 'visible' => ['type' => 'boolean'],
+        ], 'write');
+        $this->tool(
+            'setMeetingLockSettings',
+            'Lock settings applied when the meeting starts: mute on start, disable webcams / microphones / '
+            . 'private chat / public chat / shared notes, hide the user list. Only settings the site allows teachers to edit.',
+            ['bigbluebuttonbnid'],
+            ['bigbluebuttonbnid' => $id] + array_fill_keys(self::LOCKS, ['type' => 'boolean']),
+            'write'
+        );
+        $this->tool('setMeetingCompletionRules', 'Activity completion by attendance (minutes) and engagement (chats, talks, raise hand, '
+            . 'poll votes, emojis). 0 removes a rule.', ['bigbluebuttonbnid'], ['bigbluebuttonbnid' => $id,
+            'attendance' => ['type' => 'integer', 'description' => 'Minutes in the meeting']]
+            + array_fill_keys(self::ENGAGEMENT, ['type' => 'integer']), 'write');
+        $this->tool('setGuestAccess', 'Allow or refuse external guests (link + password) and whether a moderator must approve them. '
+            . 'Only when guest access is enabled on the site.', ['bigbluebuttonbnid', 'guestallowed'], [
+            'bigbluebuttonbnid' => $id, 'guestallowed' => ['type' => 'boolean'], 'mustapproveuser' => ['type' => 'boolean'],
+        ], 'write');
+        $this->tool(
+            'getGuestAccessLink',
+            'Return the guest link and password of a room that allows guests (for its managers only).',
+            ['bigbluebuttonbnid'],
+            ['bigbluebuttonbnid' => $id],
+            'read'
+        );
+        $this->tool(
+            'listParticipantRules',
+            'List the participant rules of a room (who is moderator / viewer) with readable names.',
+            ['bigbluebuttonbnid'],
+            ['bigbluebuttonbnid' => $id],
+            'read'
+        );
+        $this->tool('addParticipant', 'Add a participant rule: everyone (all), a course role (role shortname or id) or a user (id), '
+            . 'as moderator or viewer.', ['bigbluebuttonbnid', 'selectiontype', 'role'], [
+            'bigbluebuttonbnid' => $id, 'selectiontype' => ['type' => 'string', 'description' => 'all | role | user'],
+            'selectionid' => ['type' => 'string', 'description' => 'role shortname / role id / user id (empty for all)'],
+            'role' => ['type' => 'string', 'description' => 'moderator | viewer'],
+        ], 'write');
+        $this->tool(
+            'removeParticipant',
+            'Remove a participant rule from a room. The last moderator rule cannot be removed.',
+            ['bigbluebuttonbnid', 'selectiontype', 'selectionid'],
+            [
+            'bigbluebuttonbnid' => $id, 'selectiontype' => ['type' => 'string'], 'selectionid' => ['type' => 'string'],
+            ],
+            'write'
+        );
+
+        // Live meeting.
+        $this->tool(
+            'startMeeting',
+            'Create the live meeting on the BigBlueButton server so participants can join.' . $needsserver,
+            ['bigbluebuttonbnid'],
+            ['bigbluebuttonbnid' => $id, 'groupid' => ['type' => 'integer']],
+            'write'
+        );
+        $this->tool('endMeeting', 'End the live meeting for everyone.' . $needsserver, ['bigbluebuttonbnid'], [
+            'bigbluebuttonbnid' => $id, 'groupid' => ['type' => 'integer'],
+        ], 'write');
+
+        // Recordings.
+        $actions = [
+            'publish' => 'Publish a recording (students can watch it).',
+            'unpublish' => 'Unpublish a recording (hide it from students).',
+            'protect' => 'Protect a recording (only users of this Moodle can watch it).',
+            'unprotect' => 'Remove the protection of a recording.',
+        ];
+        foreach ($actions as $action => $desc) {
+            $this->tool(
+                $action . 'Recording',
+                $desc . $needsserver,
+                ['bigbluebuttonbnid', 'recordingid'],
+                ['bigbluebuttonbnid' => $id, 'recordingid' => $rec],
+                'write'
+            );
+        }
+        $this->tool(
+            'deleteRecording',
+            'Delete a recording on the server. Without confirm=true only a preview is returned.' . $needsserver,
+            ['bigbluebuttonbnid', 'recordingid'],
+            ['bigbluebuttonbnid' => $id, 'recordingid' => $rec, 'confirm' => $confirm],
+            'write'
+        );
+        $this->tool(
+            'updateRecordingMetadata',
+            'Rename a recording or change its description.' . $needsserver,
+            ['bigbluebuttonbnid', 'recordingid'],
+            ['bigbluebuttonbnid' => $id, 'recordingid' => $rec,
+            'name' => ['type' => 'string'],
+            'description' => ['type' => 'string']],
+            'write'
+        );
+        $this->tool('listImportableRecordings', 'List recordings of other rooms (optionally of one course or room) that can be imported '
+            . 'into this room.' . $needsserver, ['bigbluebuttonbnid'], ['bigbluebuttonbnid' => $id,
+            'sourcecourseid' => ['type' => 'integer'], 'sourcebigbluebuttonbnid' => ['type' => 'integer']], 'read');
+        $this->tool(
+            'importRecording',
+            'Import a recording of another room into this room.' . $needsserver,
+            ['bigbluebuttonbnid', 'recordingid'],
+            ['bigbluebuttonbnid' => $id, 'recordingid' => $rec],
+            'write'
+        );
+
+        // Reports.
+        $this->tool('getEngagementReport', 'Attendance and engagement per participant from the room logs: joins, minutes, chats, talks, '
+            . 'raise hand, poll votes, emojis — plus enrolled users who never joined.', ['bigbluebuttonbnid'], [
+            'bigbluebuttonbnid' => $id, 'groupid' => ['type' => 'integer'],
+        ], 'read');
+        $this->tool('getCompletionStatusByUser', 'Completion state of a room for one user (own state, or anyone with report/progress:view), '
+            . 'rule by rule.', ['bigbluebuttonbnid'], ['bigbluebuttonbnid' => $id, 'userid' => ['type' => 'integer']], 'read');
+
+        // Admin.
+        $this->tool('getServerStatus', 'Site admin: is a BigBlueButton server configured and reachable, which features are on '
+            . '(recordings, guest access, lock-setting editing), how many rooms exist. Never returns the shared secret.', [], [], 'read');
+        $this->tool(
+            'syncPendingRecordings',
+            'Site admin: fetch the status of recordings still processing on the server.' . $needsserver,
+            [],
+            [],
+            'admin'
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Helpers.
+    // ------------------------------------------------------------------
+
     /**
-     * Load a BBB instance + verify write access to its course.
+     * Load a BBB instance.
      *
-     * @param int $bbbid bigbluebuttonbn instance id.
-     * @param int $userid Acting user.
-     * @return \mod_bigbluebuttonbn\instance
+     * @param int $bbbid bigbluebuttonbn id.
+     * @return instance
      */
-    private function writable_instance(int $bbbid, int $userid): \mod_bigbluebuttonbn\instance {
-        $instance = \mod_bigbluebuttonbn\instance::get_from_instanceid($bbbid);
+    private static function load_instance(int $bbbid): instance {
+        $instance = instance::get_from_instanceid($bbbid);
         if (!$instance) {
             throw new \moodle_exception('invalidinstance', 'mod_bigbluebuttonbn');
         }
-        $ctx = \context_module::instance($instance->get_cm_id());
-        require_capability('mod/bigbluebuttonbn:addinstance', \context_course::instance($instance->get_course_id()), $userid);
         return $instance;
     }
 
-    protected function execute_createMeeting(array $params, array $context = []): array {
-        global $DB, $CFG;
-        require_once($CFG->dirroot . '/course/lib.php');
+    /**
+     * Load an instance the acting user may manage (moodle/course:manageactivities, as the edit form).
+     *
+     * @param int $bbbid bigbluebuttonbn id.
+     * @return instance
+     */
+    private static function managed_instance(int $bbbid): instance {
+        $instance = self::load_instance($bbbid);
+        require_capability('moodle/course:manageactivities', $instance->get_context());
+        return $instance;
+    }
 
-        $courseid = $this->clean_required($params, 'courseid', PARAM_INT);
-        $name = $this->clean_required($params, 'name', PARAM_TEXT);
-        $welcome = (string) $this->clean_optional($params, 'welcome', PARAM_TEXT, '');
-        $record = (int) (bool) $this->clean_optional($params, 'record', PARAM_BOOL, false);
-        $section = (int) $this->clean_optional($params, 'section', PARAM_INT, 0);
-        $userid = (int) ($context['userid'] ?? 0);
-
-        $course = $DB->get_record('course', ['id' => $courseid], '*', MUST_EXIST);
-        require_capability('mod/bigbluebuttonbn:addinstance', \context_course::instance($courseid), $userid);
-        $module = $DB->get_record('modules', ['name' => 'bigbluebuttonbn'], '*', MUST_EXIST);
-
-        $transaction = $DB->start_delegated_transaction();
-        try {
-            $now = time();
-            $bbbrow = (object) [
-                'course'              => $courseid,
-                'name'                => $name,
-                'intro'               => '',
-                'introformat'         => FORMAT_HTML,
-                'type'                => 0,
-                'meetingid'           => \substr(\sha1(\uniqid('', true)), 0, 24),
-                'moderatorpass'       => \substr(\sha1(\uniqid('mod', true)), 0, 12),
-                'viewerpass'          => \substr(\sha1(\uniqid('view', true)), 0, 12),
-                'wait'                => 0,
-                'record'              => $record,
-                'recordallfromstart'  => 0,
-                'recordhidebutton'    => 0,
-                'welcome'             => $welcome,
-                'voicebridge'         => 0,
-                'openingtime'         => 0,
-                'closingtime'         => 0,
-                'timecreated'         => $now,
-                'timemodified'        => $now,
-                'presentation'        => '',
-                'participants'        => \json_encode([['selectiontype' => 'all', 'selectionid' => 'all', 'role' => 'viewer']]),
-                'userlimit'           => 0,
-                'recordings_html'     => 0,
-                'recordings_deleted'  => 1,
-                'recordings_imported' => 0,
-                'recordings_preview'  => 1,
-                'guestallowed'        => 0,
-                'mustapproveuser'     => 1,
-            ];
-            $bbbid = $DB->insert_record('bigbluebuttonbn', $bbbrow);
-
-            $cm = (object) [
-                'course'              => $courseid,
-                'module'              => $module->id,
-                'instance'            => $bbbid,
-                'section'             => $section,
-                'idnumber'            => '',
-                'added'               => $now,
-                'score'               => 0,
-                'indent'              => 0,
-                'visible'             => 1,
-                'visibleoncoursepage' => 1,
-                'visibleold'          => 1,
-                'groupmode'           => 0,
-                'groupingid'          => 0,
-                'completion'          => 0,
-                'completionview'      => 0,
-                'completionexpected'  => 0,
-                'showdescription'     => 0,
-                'availability'        => null,
-                'deletioninprogress'  => 0,
-            ];
-            $cmid = $DB->insert_record('course_modules', $cm);
-            course_add_cm_to_section($course, $cmid, $section);
-            \context_module::instance($cmid);
-            rebuild_course_cache($courseid, true);
-
-            $transaction->allow_commit();
-        } catch (\Throwable $e) {
-            $transaction->rollback($e);
-            throw $e;
+    /**
+     * Update a room through update_moduleinfo with the full current form data.
+     *
+     * @param instance $instance Room.
+     * @param callable $apply function(\stdClass $data): void.
+     */
+    private static function update_room(instance $instance, callable $apply): void {
+        global $CFG;
+        require_once($CFG->dirroot . '/course/modlib.php');
+        $course = get_course($instance->get_course_id());
+        $cmrecord = get_coursemodule_from_id('bigbluebuttonbn', $instance->get_cm_id(), 0, false, MUST_EXIST);
+        [$cmrecord, $context, , $data] = get_moduleinfo_data($cmrecord, $course);
+        // The form sends the presentation as a draft area; keep an existing file.
+        if (!empty($data->presentation)) {
+            $draftid = 0;
+            file_prepare_draft_area($draftid, $context->id, 'mod_bigbluebuttonbn', 'presentation', 0);
+            $data->presentation = $draftid;
         }
+        $apply($data);
+        update_moduleinfo($cmrecord, $data, $course, null);
+    }
 
-        return ['bigbluebuttonbnid' => (int) $bbbid, 'cmid' => (int) $cmid, 'name' => $name, 'courseid' => $courseid];
+    /**
+     * Is a BBB server configured on this site?
+     *
+     * @return bool
+     */
+    private static function server_configured(): bool {
+        return trim(config::get('server_url')) !== '';
+    }
+
+    /**
+     * Error for a tool that needs a server when none is configured.
+     *
+     * @return array
+     */
+    private function no_server(): array {
+        return $this->error(
+            'server_not_configured',
+            'No BigBlueButton server is configured on this site (Site administration > Plugins > BigBlueButton > Server).'
+        );
+    }
+
+    /**
+     * Fresh room summary.
+     *
+     * @param int $bbbid bigbluebuttonbn id.
+     * @return array
+     */
+    private static function room_export(int $bbbid): array {
+        global $DB;
+        $r = $DB->get_record('bigbluebuttonbn', ['id' => $bbbid], '*', MUST_EXIST);
+        $cm = get_coursemodule_from_instance('bigbluebuttonbn', $bbbid, 0, false, MUST_EXIST);
+        $section = (int) $DB->get_field('course_sections', 'section', ['id' => $cm->section]);
+        return ['bigbluebuttonbnid' => (int) $r->id, 'cmid' => (int) $cm->id, 'courseid' => (int) $r->course, 'name' => $r->name,
+            'section' => $section, 'type' => array_search((int) $r->type, self::TYPES, true) ?: (int) $r->type,
+            'visible' => (bool) $cm->visible, 'record' => (bool) $r->record, 'wait' => (bool) $r->wait,
+            'openingtime' => (int) $r->openingtime, 'closingtime' => (int) $r->closingtime, 'userlimit' => (int) $r->userlimit,
+            'guestallowed' => (bool) $r->guestallowed, 'mustapproveuser' => (bool) $r->mustapproveuser];
+    }
+
+    /**
+     * Readable participant rules.
+     *
+     * @param array $list Rules.
+     * @param \context $ctx Context for role names.
+     * @return array
+     */
+    private static function rules_export(array $list, \context $ctx): array {
+        $all = get_all_roles($ctx);
+        $names = role_fix_names($all, $ctx, ROLENAME_ALIAS, true);
+        $out = [];
+        foreach ($list as $p) {
+            $type = (string) ($p['selectiontype'] ?? '');
+            $sel = (string) ($p['selectionid'] ?? '');
+            $label = 'everyone';
+            if ($type === 'role') {
+                $label = $sel;
+                foreach ($all as $r) {
+                    if ((string) $r->id === $sel || $r->shortname === $sel) {
+                        $label = $names[$r->id] ?? $r->shortname;
+                    }
+                }
+            } else if ($type === 'user') {
+                $u = \core_user::get_user((int) $sel);
+                $label = $u ? fullname($u) : "user {$sel}";
+            } else if ($type === 'owner') {
+                $label = 'activity owner';
+            }
+            $out[] = ['selectiontype' => $type, 'selectionid' => $sel, 'role' => $p['role'] ?? 'viewer', 'label' => $label];
+        }
+        return $out;
+    }
+
+    /**
+     * Current participant rules as stored.
+     *
+     * @param int $bbbid bigbluebuttonbn id.
+     * @return array
+     */
+    private static function stored_rules(int $bbbid): array {
+        global $DB;
+        $list = json_decode((string) $DB->get_field('bigbluebuttonbn', 'participants', ['id' => $bbbid]), true);
+        return is_array($list) ? $list : [];
+    }
+
+    /**
+     * Store a participant list through update_moduleinfo.
+     *
+     * @param instance $instance Room.
+     * @param array $list Rules.
+     */
+    private static function save_rules(instance $instance, array $list): void {
+        self::update_room($instance, function (\stdClass $data) use ($list) {
+            $data->participants = json_encode(array_values($list));
+        });
+    }
+
+    /**
+     * Preview response for a destructive tool called without confirm=true.
+     *
+     * @param string $action What would happen.
+     * @param array $details Facts about the target.
+     * @return array
+     */
+    private static function preview(string $action, array $details): array {
+        return ['executed' => false, 'confirmation_required' => true,
+            'preview' => $action, 'details' => $details,
+            'message' => 'Nothing was changed. Show this to the user and call again with confirm=true only after the user agrees.'];
+    }
+
+    /**
+     * Run a recording action through the update_recording external (its own capability checks).
+     *
+     * @param array $params Tool params.
+     * @param string $action delete|protect|unprotect|publish|unpublish|import.
+     * @return array
+     */
+    private function recording_action(array $params, string $action): array {
+        if (!self::server_configured()) {
+            return $this->no_server();
+        }
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $recid = (int) $this->clean_required($params, 'recordingid', PARAM_INT);
+        self::load_instance($bbbid);
+        \mod_bigbluebuttonbn\external\update_recording::execute($bbbid, $recid, $action, null);
+        $out = ['bigbluebuttonbnid' => $bbbid, 'recordingid' => $recid, 'action' => $action, 'done' => true];
+        if ($action !== 'delete') {
+            $r = new recording($recid);
+            $out += ['published' => (bool) $r->get('published'), 'protected' => (bool) $r->get('protected')];
+        }
+        return $out;
+    }
+
+    // ------------------------------------------------------------------
+    // Rooms.
+    // ------------------------------------------------------------------
+
+    protected function execute_createMeeting(array $params, array $context = []): array {
+        global $CFG;
+        require_once($CFG->dirroot . '/course/lib.php');
+        require_once($CFG->dirroot . '/course/modlib.php');
+        $courseid = (int) $this->clean_required($params, 'courseid', PARAM_INT);
+        $name = trim((string) $this->clean_required($params, 'name', PARAM_TEXT));
+        if ($name === '') {
+            return $this->error('invalid_name', 'name must not be empty');
+        }
+        $typename = strtolower((string) $this->clean_optional($params, 'type', PARAM_ALPHA, 'all'));
+        if (!isset(self::TYPES[$typename])) {
+            return $this->error('invalid_type', 'type must be all, room or recordings');
+        }
+        $coursectx = \context_course::instance($courseid);
+        require_capability('mod/bigbluebuttonbn:addinstance', $coursectx);
+        $type = self::TYPES[$typename];
+        if ($type !== instance::TYPE_RECORDING_ONLY) {
+            require_capability('mod/bigbluebuttonbn:addinstancewithmeeting', $coursectx);
+        }
+        if ($type !== instance::TYPE_ROOM_ONLY) {
+            require_capability('mod/bigbluebuttonbn:addinstancewithrecording', $coursectx);
+        }
+        $mi = (object) [
+            'modulename' => 'bigbluebuttonbn', 'course' => $courseid, 'instance' => 0, 'coursemodule' => 0,
+            'section' => (int) $this->clean_optional($params, 'section', PARAM_INT, 0),
+            'visible' => (int) (bool) $this->clean_optional($params, 'visible', PARAM_BOOL, true),
+            'name' => $name, 'type' => $type,
+            'introeditor' => ['text' => (string) $this->clean_optional($params, 'intro', PARAM_CLEANHTML, ''),
+                'format' => FORMAT_HTML, 'itemid' => file_get_unused_draft_itemid()],
+            'welcome' => (string) $this->clean_optional($params, 'welcome', PARAM_TEXT, ''),
+            'record' => (int) (bool) $this->clean_optional($params, 'record', PARAM_BOOL, (bool) config::get('recording_default')),
+            'wait' => (int) (bool) $this->clean_optional($params, 'wait', PARAM_BOOL, (bool) config::get('waitformoderator_default')),
+            'openingtime' => (int) $this->clean_optional($params, 'openingtime', PARAM_INT, 0),
+            'closingtime' => (int) $this->clean_optional($params, 'closingtime', PARAM_INT, 0),
+            'userlimit' => (int) $this->clean_optional($params, 'userlimit', PARAM_INT, 0),
+            'voicebridge' => 0, 'presentation' => '', 'guestallowed' => 0, 'mustapproveuser' => 1,
+            // Moodle's default participant list for a new room (creator = moderator per site setting).
+            'participants' => json_encode(\mod_bigbluebuttonbn\local\helpers\roles::get_participant_list(null, $coursectx)),
+            'cmidnumber' => '',
+        ];
+        if ($mi->closingtime && $mi->openingtime && $mi->closingtime < $mi->openingtime) {
+            return $this->error('invalid_times', 'closingtime is before openingtime');
+        }
+        $created = create_module($mi);
+        $out = self::room_export((int) $created->instance);
+        $out['participants'] = self::rules_export(self::stored_rules((int) $created->instance), $coursectx);
+        $out['server_configured'] = self::server_configured();
+        return $out;
     }
 
     protected function execute_updateMeeting(array $params, array $context = []): array {
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $instance = self::managed_instance($bbbid);
+        $changed = [];
+        self::update_room($instance, function (\stdClass $data) use ($params, &$changed) {
+            if (array_key_exists('name', $params)) {
+                $name = trim((string) clean_param($params['name'], PARAM_TEXT));
+                if ($name === '') {
+                    throw new \invalid_parameter_exception('name must not be empty');
+                }
+                $data->name = $name;
+                $changed[] = 'name';
+            }
+            if (array_key_exists('intro', $params)) {
+                $data->introeditor['text'] = (string) clean_param($params['intro'], PARAM_CLEANHTML);
+                $changed[] = 'intro';
+            }
+            foreach (
+                ['welcome' => PARAM_TEXT, 'record' => PARAM_BOOL, 'wait' => PARAM_BOOL, 'openingtime' => PARAM_INT,
+                    'closingtime' => PARAM_INT, 'userlimit' => PARAM_INT] as $k => $type
+            ) {
+                if (array_key_exists($k, $params)) {
+                    $v = clean_param($params[$k], $type);
+                    $data->{$k} = ($type === PARAM_BOOL) ? (int) (bool) $v : $v;
+                    $changed[] = $k;
+                }
+            }
+            if (!empty($data->closingtime) && !empty($data->openingtime) && $data->closingtime < $data->openingtime) {
+                throw new \invalid_parameter_exception('closingtime is before openingtime');
+            }
+        });
+        return ['updated' => $changed] + self::room_export($bbbid);
+    }
+
+    protected function execute_createMeetingCopy(array $params, array $context = []): array {
+        global $CFG, $DB;
+        require_once($CFG->dirroot . '/course/lib.php');
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $instance = self::managed_instance($bbbid);
+        $course = get_course($instance->get_course_id());
+        $coursectx = \context_course::instance($course->id);
+        require_capability('mod/bigbluebuttonbn:addinstance', $coursectx);
+        require_capability('moodle/backup:backuptargetimport', $coursectx);
+        require_capability('moodle/restore:restoretargetimport', $coursectx);
+        $sectionid = null;
+        if (array_key_exists('section', $params)) {
+            $num = max(0, (int) clean_param($params['section'], PARAM_INT));
+            course_create_sections_if_missing($course, $num);
+            $sectionid = (int) $DB->get_field('course_sections', 'id', ['course' => $course->id, 'section' => $num], MUST_EXIST);
+        }
+        $cmrecord = get_coursemodule_from_id('bigbluebuttonbn', $instance->get_cm_id(), 0, false, MUST_EXIST);
+        $newcm = duplicate_module($course, $cmrecord, $sectionid);
+        if (!$newcm) {
+            return $this->error('duplicate_failed', 'Moodle could not duplicate this room');
+        }
+        $changes = array_intersect_key($params, array_flip(['name', 'openingtime', 'closingtime']));
+        if ($changes) {
+            self::update_room(self::load_instance((int) $newcm->instance), function (\stdClass $data) use ($changes) {
+                foreach ($changes as $k => $v) {
+                    $data->{$k} = ($k === 'name') ? trim((string) clean_param($v, PARAM_TEXT)) : (int) clean_param($v, PARAM_INT);
+                }
+            });
+        }
+        return ['source' => $bbbid] + self::room_export((int) $newcm->instance);
+    }
+
+    protected function execute_deleteMeeting(array $params, array $context = []): array {
+        global $CFG, $DB;
+        require_once($CFG->dirroot . '/course/lib.php');
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $instance = self::managed_instance($bbbid);
+        if (!$this->clean_optional($params, 'confirm', PARAM_BOOL, false)) {
+            return self::preview('Delete the BigBlueButton room "' . $instance->get_meeting_name() . '"', self::room_export($bbbid) + [
+                'recordings' => (int) $DB->count_records('bigbluebuttonbn_recordings', ['bigbluebuttonbnid' => $bbbid]),
+                'logs' => (int) $DB->count_records('bigbluebuttonbn_logs', ['bigbluebuttonbnid' => $bbbid])]);
+        }
+        $cmid = $instance->get_cm_id();
+        course_delete_module($cmid);
+        return ['executed' => true, 'deleted' => true, 'bigbluebuttonbnid' => $bbbid, 'cmid' => $cmid];
+    }
+
+    protected function execute_setMeetingVisibility(array $params, array $context = []): array {
+        global $CFG;
+        require_once($CFG->dirroot . '/course/lib.php');
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $visible = (int) (bool) $this->clean_required($params, 'visible', PARAM_BOOL);
+        $instance = self::managed_instance($bbbid);
+        require_capability('moodle/course:activityvisibility', $instance->get_context());
+        set_coursemodule_visible($instance->get_cm_id(), $visible);
+        \core\event\course_module_updated::create_from_cm(
+            get_coursemodule_from_id('bigbluebuttonbn', $instance->get_cm_id(), 0, false, MUST_EXIST)
+        )->trigger();
+        return self::room_export($bbbid);
+    }
+
+    protected function execute_setMeetingLockSettings(array $params, array $context = []): array {
         global $DB;
-        $bbbid = $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
-        $this->writable_instance($bbbid, (int) ($context['userid'] ?? 0));
-        $upd = (object) ['id' => $bbbid, 'timemodified' => time()];
-        if (array_key_exists('name', $params)) {
-            $upd->name = $this->clean_optional($params, 'name', PARAM_TEXT, '');
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $instance = self::managed_instance($bbbid);
+        $applied = [];
+        $skipped = [];
+        foreach (self::LOCKS as $k) {
+            if (!array_key_exists($k, $params)) {
+                continue;
+            }
+            if (!(bool) config::get($k . '_editable')) {
+                $skipped[] = $k;
+                continue;
+            }
+            $applied[$k] = (int) (bool) clean_param($params[$k], PARAM_BOOL);
         }
-        if (array_key_exists('welcome', $params)) {
-            $upd->welcome = $this->clean_optional($params, 'welcome', PARAM_TEXT, '');
+        if ($applied) {
+            self::update_room($instance, function (\stdClass $data) use ($applied) {
+                foreach ($applied as $k => $v) {
+                    $data->{$k} = $v;
+                }
+            });
         }
-        if (array_key_exists('record', $params)) {
-            $upd->record = (int) (bool) $this->clean_optional($params, 'record', PARAM_BOOL, false);
-        }
-        if (array_key_exists('openingtime', $params)) {
-            $upd->openingtime = (int) $this->clean_optional($params, 'openingtime', PARAM_INT, 0);
-        }
-        if (array_key_exists('closingtime', $params)) {
-            $upd->closingtime = (int) $this->clean_optional($params, 'closingtime', PARAM_INT, 0);
-        }
-        $DB->update_record('bigbluebuttonbn', $upd);
-        return ['bigbluebuttonbnid' => $bbbid, 'updated' => true];
+        $r = $DB->get_record('bigbluebuttonbn', ['id' => $bbbid], implode(',', self::LOCKS), MUST_EXIST);
+        return ['bigbluebuttonbnid' => $bbbid, 'applied' => array_keys($applied),
+            'not_editable_on_site' => $skipped, 'current' => array_map('boolval', (array) $r),
+            'note' => 'Lock settings are sent to the server when the meeting starts.'];
     }
 
-    protected function execute_startMeeting(array $params, array $context = []): array {
-        $bbbid = $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
-        $groupid = (int) $this->clean_optional($params, 'groupid', PARAM_INT, 0);
-        $instance = $this->writable_instance($bbbid, (int) ($context['userid'] ?? 0));
-        $instance->set_group_id($groupid);
-        try {
-            \mod_bigbluebuttonbn\local\proxy\bigbluebutton_proxy::create_meeting($instance);
-            return ['bigbluebuttonbnid' => $bbbid, 'started' => true, 'server_available' => true];
-        } catch (\Throwable $e) {
-            return ['bigbluebuttonbnid' => $bbbid, 'started' => false, 'server_available' => false,
-                'note' => 'Starting a meeting needs a configured BigBlueButton server: ' . $e->getMessage()];
+    protected function execute_setMeetingCompletionRules(array $params, array $context = []): array {
+        global $CFG, $DB;
+        require_once($CFG->libdir . '/completionlib.php');
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $instance = self::managed_instance($bbbid);
+        $course = get_course($instance->get_course_id());
+        $completion = new \completion_info($course);
+        if (!$completion->is_enabled()) {
+            return $this->error('completion_disabled', 'Completion tracking is not enabled in this course');
         }
+        $rules = [];
+        if (array_key_exists('attendance', $params)) {
+            $rules['completionattendance'] = max(0, (int) clean_param($params['attendance'], PARAM_INT));
+        }
+        foreach (self::ENGAGEMENT as $k) {
+            if (array_key_exists($k, $params)) {
+                $rules['completionengagement' . $k] = max(0, (int) clean_param($params[$k], PARAM_INT));
+            }
+        }
+        if (!$rules) {
+            return $this->error('nothing_to_change', 'Give attendance and/or an engagement rule');
+        }
+        self::update_room($instance, function (\stdClass $data) use ($rules) {
+            foreach ($rules as $k => $v) {
+                $data->{$k} = $v;
+            }
+            $data->completion = COMPLETION_TRACKING_AUTOMATIC;
+            $data->completionunlocked = 1;
+        });
+        $fields = 'completionattendance,' . implode(',', array_map(static fn($k) => 'completionengagement' . $k, self::ENGAGEMENT));
+        $r = $DB->get_record('bigbluebuttonbn', ['id' => $bbbid], $fields, MUST_EXIST);
+        $cm = get_coursemodule_from_id('bigbluebuttonbn', $instance->get_cm_id(), 0, false, MUST_EXIST);
+        return ['bigbluebuttonbnid' => $bbbid, 'completion' => (int) $cm->completion, 'rules' => array_map('intval', (array) $r)];
     }
 
-    protected function execute_endMeeting(array $params, array $context = []): array {
-        $bbbid = $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
-        $groupid = (int) $this->clean_optional($params, 'groupid', PARAM_INT, 0);
-        $instance = $this->writable_instance($bbbid, (int) ($context['userid'] ?? 0));
-        $instance->set_group_id($groupid);
-        try {
-            $meeting = new \mod_bigbluebuttonbn\meeting($instance);
-            $meeting->end_meeting();
-            return ['bigbluebuttonbnid' => $bbbid, 'ended' => true, 'server_available' => true];
-        } catch (\Throwable $e) {
-            return ['bigbluebuttonbnid' => $bbbid, 'ended' => false, 'server_available' => false,
-                'note' => 'Ending a meeting needs a configured BigBlueButton server'];
+    protected function execute_setGuestAccess(array $params, array $context = []): array {
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $allowed = (int) (bool) $this->clean_required($params, 'guestallowed', PARAM_BOOL);
+        $instance = self::managed_instance($bbbid);
+        if (!(bool) config::get('guestaccess_enabled')) {
+            return $this->error('guest_access_disabled_on_site', 'Guest access is turned off for this site (BigBlueButton experimental settings).');
         }
+        self::update_room($instance, function (\stdClass $data) use ($params, $allowed) {
+            $data->guestallowed = $allowed;
+            if (array_key_exists('mustapproveuser', $params)) {
+                $data->mustapproveuser = (int) (bool) clean_param($params['mustapproveuser'], PARAM_BOOL);
+            }
+        });
+        return self::room_export($bbbid);
+    }
+
+    protected function execute_getGuestAccessLink(array $params, array $context = []): array {
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $instance = self::managed_instance($bbbid);
+        if (!(bool) config::get('guestaccess_enabled')) {
+            return $this->error('guest_access_disabled_on_site', 'Guest access is turned off for this site.');
+        }
+        if (!$instance->is_guest_allowed()) {
+            return $this->error('guests_not_allowed', 'This room does not allow guests (use setGuestAccess).');
+        }
+        return ['bigbluebuttonbnid' => $bbbid, 'guest_url' => $instance->get_guest_access_url()->out(false),
+            'password' => $instance->get_guest_access_password(),
+            'moderator_approval' => $instance->is_moderator_approval_required()];
+    }
+
+    protected function execute_listParticipantRules(array $params, array $context = []): array {
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $instance = self::managed_instance($bbbid);
+        return ['bigbluebuttonbnid' => $bbbid, 'rules' => self::rules_export(self::stored_rules($bbbid), $instance->get_context())];
     }
 
     protected function execute_addParticipant(array $params, array $context = []): array {
         global $DB;
-        $bbbid = $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
-        $selectiontype = $this->clean_required($params, 'selectiontype', PARAM_ALPHA);
-        $selectionid = (string) $this->clean_optional($params, 'selectionid', PARAM_TEXT, 'all');
-        $role = $this->clean_required($params, 'role', PARAM_ALPHA);
-        $this->writable_instance($bbbid, (int) ($context['userid'] ?? 0));
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $type = strtolower((string) $this->clean_required($params, 'selectiontype', PARAM_ALPHA));
+        $role = strtolower((string) $this->clean_required($params, 'role', PARAM_ALPHA));
+        $sel = trim((string) $this->clean_optional($params, 'selectionid', PARAM_TEXT, ''));
+        $instance = self::managed_instance($bbbid);
         if (!in_array($role, ['moderator', 'viewer'], true)) {
-            throw new \invalid_parameter_exception('role must be moderator or viewer');
+            return $this->error('invalid_role', 'role must be moderator or viewer');
         }
-        $record = $DB->get_record('bigbluebuttonbn', ['id' => $bbbid], '*', MUST_EXIST);
-        $list = \json_decode((string) $record->participants, true);
-        if (!is_array($list)) {
-            $list = [];
+        $coursectx = \context_course::instance($instance->get_course_id());
+        if ($type === 'all') {
+            $sel = 'all';
+        } else if ($type === 'role') {
+            $r = ctype_digit($sel) ? $DB->get_record('role', ['id' => (int) $sel]) : $DB->get_record('role', ['shortname' => $sel]);
+            if (!$r) {
+                return $this->error('invalid_role_selection', "No role \"{$sel}\"");
+            }
+            $sel = (string) $r->id;
+        } else if ($type === 'user') {
+            if (!ctype_digit($sel) || !is_enrolled($coursectx, (int) $sel, '', true)) {
+                return $this->error('invalid_user', 'selectionid must be the id of a user actively enrolled in this course');
+            }
+        } else {
+            return $this->error('invalid_selectiontype', 'selectiontype must be all, role or user');
         }
-        $list[] = ['selectiontype' => $selectiontype, 'selectionid' => $selectionid, 'role' => $role];
-        $DB->set_field('bigbluebuttonbn', 'participants', \json_encode(array_values($list)), ['id' => $bbbid]);
-        return ['bigbluebuttonbnid' => $bbbid, 'participants' => $list];
+        $list = array_values(array_filter(self::stored_rules($bbbid), static fn($p) =>
+            !(($p['selectiontype'] ?? '') === $type && (string) ($p['selectionid'] ?? '') === $sel)));
+        $list[] = ['selectiontype' => $type, 'selectionid' => $sel, 'role' => $role];
+        self::save_rules($instance, $list);
+        return ['bigbluebuttonbnid' => $bbbid, 'added' => ['selectiontype' => $type, 'selectionid' => $sel, 'role' => $role],
+            'rules' => self::rules_export(self::stored_rules($bbbid), $instance->get_context())];
     }
 
     protected function execute_removeParticipant(array $params, array $context = []): array {
-        global $DB;
-        $bbbid = $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
-        $selectiontype = $this->clean_required($params, 'selectiontype', PARAM_ALPHA);
-        $selectionid = (string) $this->clean_required($params, 'selectionid', PARAM_TEXT);
-        $this->writable_instance($bbbid, (int) ($context['userid'] ?? 0));
-        $record = $DB->get_record('bigbluebuttonbn', ['id' => $bbbid], '*', MUST_EXIST);
-        $list = \json_decode((string) $record->participants, true);
-        if (!is_array($list)) {
-            $list = [];
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $type = strtolower((string) $this->clean_required($params, 'selectiontype', PARAM_ALPHA));
+        $sel = trim((string) $this->clean_required($params, 'selectionid', PARAM_TEXT));
+        $instance = self::managed_instance($bbbid);
+        $before = self::stored_rules($bbbid);
+        $after = array_values(array_filter($before, static fn($p) =>
+            !(($p['selectiontype'] ?? '') === $type && (string) ($p['selectionid'] ?? '') === $sel)));
+        if (count($after) === count($before)) {
+            return $this->error('rule_not_found', 'No such participant rule in this room');
         }
-        $before = count($list);
-        $list = array_values(array_filter($list, static fn($p) =>
-            !(($p['selectiontype'] ?? '') === $selectiontype && (string) ($p['selectionid'] ?? '') === $selectionid)));
-        $DB->set_field('bigbluebuttonbn', 'participants', \json_encode($list), ['id' => $bbbid]);
-        return ['bigbluebuttonbnid' => $bbbid, 'removed' => $before - count($list), 'participants' => $list];
+        if (!array_filter($after, static fn($p) => ($p['role'] ?? '') === 'moderator')) {
+            return $this->error('last_moderator', 'This is the last moderator rule; add another moderator first');
+        }
+        self::save_rules($instance, $after);
+        return ['bigbluebuttonbnid' => $bbbid, 'removed' => count($before) - count($after),
+            'rules' => self::rules_export(self::stored_rules($bbbid), $instance->get_context())];
+    }
+
+    // ------------------------------------------------------------------
+    // Live meeting.
+    // ------------------------------------------------------------------
+
+    protected function execute_startMeeting(array $params, array $context = []): array {
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $groupid = (int) $this->clean_optional($params, 'groupid', PARAM_INT, 0);
+        $instance = self::managed_instance($bbbid);
+        require_capability('mod/bigbluebuttonbn:join', $instance->get_context());
+        if (!self::server_configured()) {
+            return $this->no_server();
+        }
+        if ($groupid) {
+            $instance = instance::get_group_instance_from_instance($instance, $groupid) ?? $instance;
+        }
+        $meeting = new \mod_bigbluebuttonbn\meeting($instance);
+        $meeting->create_meeting();
+        return ['bigbluebuttonbnid' => $bbbid, 'groupid' => $groupid, 'started' => true, 'running' => (bool) $meeting->is_running()];
+    }
+
+    protected function execute_endMeeting(array $params, array $context = []): array {
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $groupid = (int) $this->clean_optional($params, 'groupid', PARAM_INT, 0);
+        self::managed_instance($bbbid);
+        if (!self::server_configured()) {
+            return $this->no_server();
+        }
+        $res = \mod_bigbluebuttonbn\external\end_meeting::execute($bbbid, $groupid);
+        return ['bigbluebuttonbnid' => $bbbid, 'groupid' => $groupid, 'ended' => true, 'warnings' => $res['warnings'] ?? []];
+    }
+
+    // ------------------------------------------------------------------
+    // Recordings.
+    // ------------------------------------------------------------------
+
+    protected function execute_publishRecording(array $params, array $context = []): array {
+        return $this->recording_action($params, 'publish');
+    }
+
+    protected function execute_unpublishRecording(array $params, array $context = []): array {
+        return $this->recording_action($params, 'unpublish');
+    }
+
+    protected function execute_protectRecording(array $params, array $context = []): array {
+        return $this->recording_action($params, 'protect');
+    }
+
+    protected function execute_unprotectRecording(array $params, array $context = []): array {
+        return $this->recording_action($params, 'unprotect');
+    }
+
+    protected function execute_deleteRecording(array $params, array $context = []): array {
+        if (!self::server_configured()) {
+            return $this->no_server();
+        }
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $recid = (int) $this->clean_required($params, 'recordingid', PARAM_INT);
+        $instance = self::load_instance($bbbid);
+        require_capability('mod/bigbluebuttonbn:deleterecordings', $instance->get_context());
+        if (!$this->clean_optional($params, 'confirm', PARAM_BOOL, false)) {
+            $r = new recording($recid);
+            return self::preview(
+                'Delete the recording "' . $r->get('name') . '" on the BigBlueButton server',
+                ['recordingid' => $recid, 'bigbluebuttonbnid' => (int) $r->get('bigbluebuttonbnid'),
+                'starttime' => (int) $r->get('starttime'),
+                'imported' => (bool) $r->get('imported')]
+            );
+        }
+        return ['executed' => true] + $this->recording_action($params, 'delete');
+    }
+
+    protected function execute_updateRecordingMetadata(array $params, array $context = []): array {
+        if (!self::server_configured()) {
+            return $this->no_server();
+        }
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $recid = (int) $this->clean_required($params, 'recordingid', PARAM_INT);
+        $instance = self::load_instance($bbbid);
+        require_capability('mod/bigbluebuttonbn:managerecordings', $instance->get_context());
+        $r = new recording($recid);
+        if ((int) $r->get('bigbluebuttonbnid') !== $bbbid) {
+            return $this->error('recording_not_in_room', 'This recording does not belong to that room');
+        }
+        if (array_key_exists('name', $params)) {
+            $r->set('name', (string) clean_param($params['name'], PARAM_TEXT));
+        }
+        if (array_key_exists('description', $params)) {
+            $r->set('description', (string) clean_param($params['description'], PARAM_TEXT));
+        }
+        $r->update();
+        return ['bigbluebuttonbnid' => $bbbid, 'recordingid' => $recid, 'name' => $r->get('name'), 'description' => $r->get('description')];
+    }
+
+    protected function execute_listImportableRecordings(array $params, array $context = []): array {
+        if (!self::server_configured()) {
+            return $this->no_server();
+        }
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $instance = self::managed_instance($bbbid);
+        require_capability('mod/bigbluebuttonbn:importrecordings', $instance->get_context());
+        $res = \mod_bigbluebuttonbn\external\get_recordings_to_import::execute(
+            $bbbid,
+            (int) $this->clean_optional($params, 'sourcebigbluebuttonbnid', PARAM_INT, 0),
+            (int) $this->clean_optional($params, 'sourcecourseid', PARAM_INT, 0),
+            'import'
+        );
+        $rows = json_decode((string) ($res['tabledata']['data'] ?? '[]'), true) ?: [];
+        return ['bigbluebuttonbnid' => $bbbid, 'status' => (bool) ($res['status'] ?? false), 'count' => count($rows),
+            'recordings' => array_map(static fn($row) => array_intersect_key(
+                (array) $row,
+                array_flip(['id', 'recordingid', 'name', 'description', 'date', 'duration', 'playback'])
+            ), $rows)];
+    }
+
+    protected function execute_importRecording(array $params, array $context = []): array {
+        return $this->recording_action($params, 'import');
+    }
+
+    // ------------------------------------------------------------------
+    // Reports.
+    // ------------------------------------------------------------------
+
+    protected function execute_getEngagementReport(array $params, array $context = []): array {
+        global $DB;
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $instance = self::load_instance($bbbid);
+        $ctx = $instance->get_context();
+        // Room logs are Moodle logs: same gate as the course logs report.
+        require_capability('report/log:view', \context_course::instance($instance->get_course_id()));
+        $cm = $instance->get_cm();
+        $groupid = (int) $this->clean_optional($params, 'groupid', PARAM_INT, 0);
+        $groupmode = groups_get_activity_groupmode($cm);
+        $allgroups = has_capability('moodle/site:accessallgroups', $ctx);
+        if ($groupid && $groupmode == SEPARATEGROUPS && !$allgroups && !groups_is_member($groupid)) {
+            return $this->error('group_denied', 'You are not a member of that group');
+        }
+        if (!$groupid && $groupmode == SEPARATEGROUPS && !$allgroups) {
+            $groupid = (int) groups_get_activity_group($cm, false) ?: -1;
+        }
+        $fields = 'u.id, u.firstname, u.lastname, u.firstnamephonetic, u.lastnamephonetic, u.middlename, u.alternatename';
+        $enrolled = ($groupid === -1) ? [] : get_enrolled_users(
+            $ctx,
+            'mod/bigbluebuttonbn:join',
+            max(0, $groupid),
+            $fields,
+            'u.lastname, u.firstname',
+            0,
+            0,
+            true
+        );
+        $logs = $DB->get_records_select(
+            'bigbluebuttonbn_logs',
+            'bigbluebuttonbnid = ? AND log IN (?, ?)',
+            [$bbbid, \mod_bigbluebuttonbn\logger::EVENT_JOIN, \mod_bigbluebuttonbn\logger::EVENT_SUMMARY],
+            'timecreated ASC'
+        );
+        $rows = [];
+        foreach ($enrolled as $u) {
+            $rows[$u->id] = ['userid' => (int) $u->id, 'fullname' => fullname($u), 'joins' => 0, 'last_join' => null, 'minutes' => 0]
+                + array_fill_keys(self::ENGAGEMENT, 0);
+        }
+        foreach ($logs as $log) {
+            if (!isset($rows[$log->userid])) {
+                continue;
+            }
+            if ($log->log === \mod_bigbluebuttonbn\logger::EVENT_JOIN) {
+                $rows[$log->userid]['joins']++;
+                $rows[$log->userid]['last_join'] = (int) $log->timecreated;
+            } else {
+                $summary = json_decode((string) $log->meta);
+                $rows[$log->userid]['minutes'] += empty($summary->data->duration) ? 0 : (int) ($summary->data->duration / 60);
+                foreach (self::ENGAGEMENT as $k) {
+                    $rows[$log->userid][$k] += (int) ($summary->data->engagement->$k ?? 0);
+                }
+            }
+        }
+        $never = count(array_filter($rows, static fn($r) => $r['joins'] === 0));
+        return ['bigbluebuttonbnid' => $bbbid, 'name' => $instance->get_meeting_name(), 'participants' => count($rows),
+            'never_joined' => $never, 'users' => array_values($rows),
+            'note' => 'Minutes and engagement come from the server summary callback; they stay 0 until a meeting has ended.'];
+    }
+
+    protected function execute_getCompletionStatusByUser(array $params, array $context = []): array {
+        global $CFG, $USER;
+        require_once($CFG->libdir . '/completionlib.php');
+        $bbbid = (int) $this->clean_required($params, 'bigbluebuttonbnid', PARAM_INT);
+        $userid = (int) $this->clean_optional($params, 'userid', PARAM_INT, $USER->id);
+        $instance = self::load_instance($bbbid);
+        $ctx = $instance->get_context();
+        require_capability('mod/bigbluebuttonbn:view', $ctx);
+        if ($userid !== (int) $USER->id) {
+            require_capability('report/progress:view', \context_course::instance($instance->get_course_id()));
+        }
+        $course = get_course($instance->get_course_id());
+        $cm = $instance->get_cm();
+        $completion = new \completion_info($course);
+        if (!$completion->is_enabled($cm)) {
+            return ['bigbluebuttonbnid' => $bbbid, 'userid' => $userid, 'tracking' => false];
+        }
+        $data = $completion->get_data($cm, false, $userid);
+        $custom = new \mod_bigbluebuttonbn\completion\custom_completion($cm, $userid);
+        $rules = [];
+        foreach ($custom->get_available_custom_rules() as $rule) {
+            $rules[$rule] = ($custom->get_state($rule) == COMPLETION_COMPLETE) ? 'complete' : 'incomplete';
+        }
+        $states = [COMPLETION_INCOMPLETE => 'incomplete', COMPLETION_COMPLETE => 'complete',
+            COMPLETION_COMPLETE_PASS => 'complete_pass', COMPLETION_COMPLETE_FAIL => 'complete_fail'];
+        return ['bigbluebuttonbnid' => $bbbid, 'userid' => $userid, 'tracking' => true,
+            'state' => $states[(int) $data->completionstate] ?? 'unknown', 'rules' => $rules];
+    }
+
+    // ------------------------------------------------------------------
+    // Admin.
+    // ------------------------------------------------------------------
+
+    protected function execute_getServerStatus(array $params, array $context = []): array {
+        global $DB;
+        require_capability('moodle/site:config', \context_system::instance());
+        $configured = self::server_configured();
+        $version = null;
+        if ($configured) {
+            try {
+                $version = \mod_bigbluebuttonbn\local\proxy\bigbluebutton_proxy::get_server_version();
+            } catch (\Throwable $e) {
+                $version = null;
+            }
+        }
+        $editable = [];
+        foreach (self::LOCKS as $k) {
+            $editable[$k] = (bool) config::get($k . '_editable');
+        }
+        return [
+            'module_enabled' => (bool) $DB->get_field('modules', 'visible', ['name' => 'bigbluebuttonbn']),
+            'server_configured' => $configured,
+            'server_reachable' => $version !== null,
+            'server_version' => $version,
+            'recordings_enabled' => config::recordings_enabled(),
+            'guest_access_enabled' => (bool) config::get('guestaccess_enabled'),
+            'lock_settings_editable' => $editable,
+            'rooms' => (int) $DB->count_records('bigbluebuttonbn'),
+            'recordings' => (int) $DB->count_records('bigbluebuttonbn_recordings'),
+        ];
+    }
+
+    protected function execute_syncPendingRecordings(array $params, array $context = []): array {
+        global $DB;
+        require_capability('moodle/site:config', \context_system::instance());
+        if (!self::server_configured()) {
+            return $this->no_server();
+        }
+        $before = (int) $DB->count_records('bigbluebuttonbn_recordings', ['status' => recording::RECORDING_STATUS_AWAITING]);
+        recording::sync_pending_recordings_from_server();
+        $after = (int) $DB->count_records('bigbluebuttonbn_recordings', ['status' => recording::RECORDING_STATUS_AWAITING]);
+        return ['pending_before' => $before, 'pending_after' => $after];
     }
 }
