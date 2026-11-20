@@ -39,6 +39,7 @@
 namespace local_aiconnectbbb\module;
 
 use local_aiconnect\module\module_base;
+use local_aiconnectbbb\local\confirm_text as ConfirmText;
 use mod_bigbluebuttonbn\instance;
 use mod_bigbluebuttonbn\local\config;
 use mod_bigbluebuttonbn\recording;
@@ -58,6 +59,9 @@ class pro_module extends module_base {
     /** Lock settings (each has a site "{name}_editable" setting). */
     private const LOCKS = ['muteonstart', 'disablecam', 'disablemic', 'disableprivatechat', 'disablepublicchat',
         'disablenote', 'hideuserlist'];
+
+    /** @var array<int,string> Tools that need the user's confirmation (user-confirm-v1). */
+    public const GATED_TOOLS = ['deleteMeeting', 'deleteRecording', 'endMeeting', 'removeParticipant'];
 
     /** Engagement completion rules. */
     private const ENGAGEMENT = ['chats', 'talks', 'raisehand', 'pollvotes', 'emojis'];
@@ -79,18 +83,40 @@ class pro_module extends module_base {
         if ($required) {
             $schema['required'] = $required;
         }
-        $this->register_tool($name, [
+        $config = [
             'description'         => $description,
             'input_schema'        => $schema,
             'required_scope'      => $scope,
             'requires_capability' => self::CAP,
-        ]);
+        ];
+        if (in_array($name, self::GATED_TOOLS, true)) {
+            // User confirmation (user-confirm-v1, core 2.2.7): the core gate asks the
+            // token's owner on the AI actions page; preview_{tool} builds their sentence.
+            $config['confirmation'] = ['required' => true, 'risk' => 'destructive', 'preview' => 'preview_' . $name];
+        }
+        $this->register_tool($name, $config);
+    }
+
+    /**
+     * Fail closed on a core without the user confirmation flow (< 2.2.7): a gated tool
+     * never runs there, and the agent's own confirm flag is never trusted.
+     *
+     * @param string $toolname Short name.
+     * @param array  $params   Arguments.
+     * @param array  $context  Context.
+     * @return array
+     */
+    public function execute_tool(string $toolname, array $params, array $context = []): array {
+        if (in_array($toolname, self::GATED_TOOLS, true) && !defined(module_base::class . '::CONFIRMATION_FLOW')) {
+            return ['error' => 'core_update_required', 'statusCode' => 501,
+                'message' => 'This action needs AI Connect for Moodle 2.2.7 or later (user confirmation). Nothing was done.'];
+        }
+        return parent::execute_tool($toolname, $params, $context);
     }
 
     protected function register_tools(): void {
         $id = ['type' => 'integer', 'description' => 'BigBlueButton activity id (bigbluebuttonbn.id)'];
         $rec = ['type' => 'integer', 'description' => 'Moodle recording id (bigbluebuttonbn_recordings.id)'];
-        $confirm = ['type' => 'boolean', 'description' => 'Must be true to actually run; without it the tool only returns a preview'];
         $needsserver = ' Needs a configured BigBlueButton server.';
 
         // Rooms.
@@ -123,9 +149,9 @@ class pro_module extends module_base {
         ], 'write');
         $this->tool(
             'deleteMeeting',
-            'Delete a BigBlueButton room with its logs. Without confirm=true only a preview is returned.',
+            'Delete a BigBlueButton room with its logs. The signed-in user must confirm it on the site first.',
             ['bigbluebuttonbnid'],
-            ['bigbluebuttonbnid' => $id, 'confirm' => $confirm],
+            ['bigbluebuttonbnid' => $id],
             'write'
         );
         $this->tool('setMeetingVisibility', 'Show or hide a BigBlueButton room for students.', ['bigbluebuttonbnid', 'visible'], [
@@ -207,9 +233,9 @@ class pro_module extends module_base {
         }
         $this->tool(
             'deleteRecording',
-            'Delete a recording on the server. Without confirm=true only a preview is returned.' . $needsserver,
+            'Delete a recording on the server. The signed-in user must confirm it on the site first.' . $needsserver,
             ['bigbluebuttonbnid', 'recordingid'],
-            ['bigbluebuttonbnid' => $id, 'recordingid' => $rec, 'confirm' => $confirm],
+            ['bigbluebuttonbnid' => $id, 'recordingid' => $rec],
             'write'
         );
         $this->tool(
@@ -410,7 +436,7 @@ class pro_module extends module_base {
     private static function preview(string $action, array $details): array {
         return ['executed' => false, 'confirmation_required' => true,
             'preview' => $action, 'details' => $details,
-            'message' => 'Nothing was changed. Show this to the user and call again with confirm=true only after the user agrees.'];
+            'message' => 'Nothing was changed.'];
     }
 
     /**
@@ -992,5 +1018,95 @@ class pro_module extends module_base {
         recording::sync_pending_recordings_from_server();
         $after = (int) $DB->count_records('bigbluebuttonbn_recordings', ['status' => recording::RECORDING_STATUS_AWAITING]);
         return ['pending_before' => $before, 'pending_after' => $after];
+    }
+
+    // ------------------------------------------------------------------
+    // Confirmation previews (user-confirm-v1): validate + permission checks,
+    // no side effect; the sentence is in the user's language.
+    // ------------------------------------------------------------------
+
+    /**
+     * Preview: deleteMeeting.
+     *
+     * @param array $args Arguments.
+     * @param array $context Context.
+     * @return array
+     */
+    public function preview_deleteMeeting(array $args, array $context): array {
+        $p = $this->execute_deleteMeeting(['confirm' => false] + $args, $context);
+        if (isset($p['error'])) {
+            return $p;
+        }
+        $d = $p['details'];
+        $a = (object) ['name' => format_string($d['name']), 'recordings' => (int) $d['recordings'], 'logs' => (int) $d['logs']];
+        return ['summary' => ConfirmText::summary('deleteMeeting', 'confirm_deletemeeting', $a),
+            'details' => [ConfirmText::line('confirm_deletemeeting_detail', $a)], 'room' => $d];
+    }
+
+    /**
+     * Preview: deleteRecording.
+     *
+     * @param array $args Arguments.
+     * @param array $context Context.
+     * @return array
+     */
+    public function preview_deleteRecording(array $args, array $context): array {
+        $p = $this->execute_deleteRecording(['confirm' => false] + $args, $context);
+        if (isset($p['error'])) {
+            return $p;
+        }
+        $r = new recording((int) $p['details']['recordingid']);
+        $room = self::load_instance((int) $p['details']['bigbluebuttonbnid']);
+        $a = (object) ['name' => format_string((string) $r->get('name')), 'room' => format_string($room->get_meeting_name())];
+        return ['summary' => ConfirmText::summary('deleteRecording', 'confirm_deleterecording', $a),
+            'details' => [ConfirmText::line('confirm_deleterecording_detail')], 'recording' => $p['details']];
+    }
+
+    /**
+     * Preview: endMeeting.
+     *
+     * @param array $args Arguments.
+     * @param array $context Context.
+     * @return array
+     */
+    public function preview_endMeeting(array $args, array $context): array {
+        $bbbid = (int) $this->clean_required($args, 'bigbluebuttonbnid', PARAM_INT);
+        $instance = self::managed_instance($bbbid);
+        if (!self::server_configured()) {
+            return $this->no_server();
+        }
+        $name = format_string($instance->get_meeting_name());
+        return ['summary' => ConfirmText::summary('endMeeting', 'confirm_endmeeting', $name),
+            'details' => [ConfirmText::line('confirm_endmeeting_detail')], 'bigbluebuttonbnid' => $bbbid];
+    }
+
+    /**
+     * Preview: removeParticipant.
+     *
+     * @param array $args Arguments.
+     * @param array $context Context.
+     * @return array
+     */
+    public function preview_removeParticipant(array $args, array $context): array {
+        $bbbid = (int) $this->clean_required($args, 'bigbluebuttonbnid', PARAM_INT);
+        $type = strtolower((string) $this->clean_required($args, 'selectiontype', PARAM_ALPHA));
+        $sel = trim((string) $this->clean_required($args, 'selectionid', PARAM_TEXT));
+        $instance = self::managed_instance($bbbid);
+        $before = self::stored_rules($bbbid);
+        $after = array_values(array_filter($before, static fn($p) =>
+            !(($p['selectiontype'] ?? '') === $type && (string) ($p['selectionid'] ?? '') === $sel)));
+        if (count($after) === count($before)) {
+            return $this->error('rule_not_found', 'No such participant rule in this room');
+        }
+        if (!array_filter($after, static fn($p) => ($p['role'] ?? '') === 'moderator')) {
+            return $this->error('last_moderator', 'This is the last moderator rule; add another moderator first');
+        }
+        $removed = array_values(array_filter($before, static fn($p) =>
+            (($p['selectiontype'] ?? '') === $type && (string) ($p['selectionid'] ?? '') === $sel)));
+        $rules = self::rules_export($removed, $instance->get_context());
+        $who = $rules ? (string) ($rules[0]['label'] ?? ($type . ' ' . $sel)) : ($type . ' ' . $sel);
+        $a = (object) ['who' => $who, 'room' => format_string($instance->get_meeting_name())];
+        return ['summary' => ConfirmText::summary('removeParticipant', 'confirm_removeparticipant', $a),
+            'details' => [ConfirmText::line('confirm_removeparticipant_detail', $a)], 'rule' => $rules];
     }
 }
