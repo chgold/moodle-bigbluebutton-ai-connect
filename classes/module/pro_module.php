@@ -38,6 +38,7 @@
 
 namespace local_aiconnectbbb\module;
 
+use local_aiconnect\local\activity_access;
 use local_aiconnect\module\module_base;
 use local_aiconnectbbb\local\confirm_text as ConfirmText;
 use mod_bigbluebuttonbn\instance;
@@ -289,6 +290,11 @@ class pro_module extends module_base {
      * @return instance
      */
     private static function load_instance(int $bbbid): instance {
+        global $USER;
+        // SEC-25: the room page runs require_login($course, false, $cm) first — the acting user must be
+        // able to enter the course (active enrolment / course:view, hidden course) and see the activity.
+        // Same "not found" answer for a room the user cannot see as for a missing one.
+        activity_access::require_instance('bigbluebuttonbn', $bbbid, (int) $USER->id, 'BigBlueButton activity');
         $instance = instance::get_from_instanceid($bbbid);
         if (!$instance) {
             throw new \moodle_exception('invalidinstance', 'mod_bigbluebuttonbn');
@@ -467,7 +473,7 @@ class pro_module extends module_base {
     // ------------------------------------------------------------------
 
     protected function execute_createMeeting(array $params, array $context = []): array {
-        global $CFG;
+        global $CFG, $USER;
         require_once($CFG->dirroot . '/course/lib.php');
         require_once($CFG->dirroot . '/course/modlib.php');
         $courseid = (int) $this->clean_required($params, 'courseid', PARAM_INT);
@@ -479,6 +485,8 @@ class pro_module extends module_base {
         if (!isset(self::TYPES[$typename])) {
             return $this->error('invalid_type', 'type must be all, room or recordings');
         }
+        // SEC-25: course/modedit.php runs require_login($course) before the add-activity capability.
+        activity_access::require_course($courseid, (int) $USER->id);
         $coursectx = \context_course::instance($courseid);
         require_capability('mod/bigbluebuttonbn:addinstance', $coursectx);
         $type = self::TYPES[$typename];

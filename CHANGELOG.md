@@ -1,5 +1,15 @@
 # Changelog — local_aiconnectbbb
 
+## [1.1.2] — 2026-12-03
+
+### Security
+- **Room tools now run Moodle's own course-entry check first (SEC-25).** Every tool that takes a
+  `bigbluebuttonbnid` checks, like the room page (`require_login($course, false, $cm)`), that the
+  acting user can enter the course (active enrolment or `moodle/course:view`; hidden course) and
+  see the activity; a room the user cannot see answers "not found", like a missing one.
+  `createMeeting` checks course entry before the add-activity capability, as `course/modedit.php`.
+  Before, a teacher whose enrolment was suspended kept his role and could still manage rooms.
+
 ## [1.1.1] — 2026-11-20
 
 ### Security
