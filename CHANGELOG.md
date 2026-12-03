@@ -2,6 +2,8 @@
 
 ## [1.1.2] — 2026-12-03
 
+- Security: requires the AI Connect core 2.2.15 — during a licence-server outage the Pro tools stay on only for a key validated for this add-on in the last 72 hours; AICONNECT_EDITION=pro works only together with AICONNECT_TEST_SERVER=1 on test servers.
+
 ### Security
 - **Room tools now run Moodle's own course-entry check first (SEC-25).** Every tool that takes a
   `bigbluebuttonbnid` checks, like the room page (`require_login($course, false, $cm)`), that the
